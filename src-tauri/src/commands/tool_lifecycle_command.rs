@@ -551,7 +551,7 @@ fn build_tool_action_line(
         // ① WSL 工具(override 是 UNC `\\wsl$\<distro>\...`):锚定的绝对路径是 Windows
         //    主机路径,跨 wsl.exe 进入 distro 文件系统后无效;且 enumerate 不参与 WSL。
         //    install 走 POSIX 安装优先级,update 走 POSIX 静态/官方 update 命令,
-        //    再通过 wsl.exe -d distro -- sh 包一层。
+        //    再通过 wsl.exe 在所选的 Linux shell 环境中执行。
         //    **必须用 wsl_tool_action_shell_command 而非 tool_action_shell_command**:
         //    后者在 Windows target 给 hermes 返回 PowerShell installer,且 Windows batch
         //    语义也不适合跨 wsl.exe;这里统一替换为 POSIX 版安装/更新命令。
@@ -615,6 +615,37 @@ fn build_tool_action_line(
     }
 }
 
+/// cmd.exe and the user's shell must not parse the POSIX action text. The
+/// decoder has no double quotes or percent signs and passes one argument to sh.
+#[cfg(any(target_os = "windows", all(test, unix)))]
+fn wsl_lifecycle_auto_command(command: &str, flag: Option<&str>) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    fn encoded_sh(script: &str) -> String {
+        format!(
+            "sh -c 'script=$(echo {} | base64 -d) || exit 1; set -f; IFS=; exec sh -c $script'",
+            STANDARD.encode(script)
+        )
+    }
+
+    let select_flag = match flag {
+        Some(flag) => format!("flag={}", shell_single_quote(flag)),
+        None => {
+            "case ${shell##*/} in sh|dash) flag=-c ;; fish) flag=-lc ;; *) flag=-lic ;; esac".into()
+        }
+    };
+    // WSL's default shell comes from passwd. Unlike a version probe, an
+    // install/update may already have changed files when it returns an error.
+    // Initialize the shell once and return that execution's status.
+    let bootstrap = format!(
+        r#"entry=$(getent passwd "$(id -u)" 2>/dev/null) || entry=;
+shell=${{entry##*:}}; shell=${{shell:-${{SHELL:-/bin/sh}}}};
+{select_flag}; exec "$shell" "$flag" {}"#,
+        shell_single_quote(&encoded_sh(command))
+    );
+    encoded_sh(&bootstrap)
+}
+
 #[cfg(target_os = "windows")]
 fn build_wsl_tool_action_line(
     distro: &str,
@@ -641,6 +672,14 @@ fn build_wsl_tool_action_line(
     } else {
         default_flag_for_shell(shell)
     };
+
+    if force_shell.is_none() {
+        let command = wsl_lifecycle_auto_command(command, force_shell_flag);
+        return Ok(format!(
+            "wsl.exe -d {distro} --exec sh -c {}",
+            windows_cmd_double_quote_arg(&command)
+        ));
+    }
 
     Ok(format!(
         "wsl.exe -d {distro} -- {shell} {flag} {}",
@@ -1705,6 +1744,53 @@ pub(super) fn is_conflicting(installs: &[ToolInstallation]) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn wsl_auto_action_inherits_shell_path_and_returns_first_exit_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let write_exe = |name: &str, script: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_exe(
+            "getent",
+            "#!/bin/sh\nprintf 'fixture:x:1000:1000::/tmp:%s/fish\\n' \"$FIXTURE\"",
+        );
+        write_exe(
+            "fish",
+            r#"#!/bin/sh
+[ "$1" = -lc ] || exit 97
+export PATH="$FIXTURE/prefix with spaces:$PATH"
+exec /bin/sh -c "$2""#,
+        );
+        std::fs::create_dir(root.path().join("prefix with spaces")).unwrap();
+        write_exe(
+            "prefix with spaces/npm",
+            r#"#!/bin/sh
+echo invoked >> "$FIXTURE/calls"
+printf '%s' "$1"
+exit 42"#,
+        );
+
+        let command = wsl_lifecycle_auto_command(r#"npm '中文 " %NAME% ! & $HOME'"#, None);
+        let result = std::process::Command::new("/bin/sh")
+            .args(["-c", &command])
+            .env_clear()
+            .env("FIXTURE", root.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(42), "{result:?}");
+        assert_eq!(result.stdout, "中文 \" %NAME% ! & $HOME".as_bytes());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("calls")).unwrap(),
+            "invoked\n"
+        );
+    }
+
     #[test]
     fn pi_managed_install_anchors_to_self_update() {
         let dir = tempfile::tempdir().unwrap();
@@ -2270,8 +2356,30 @@ mod tests {
         }
 
         #[test]
-        fn wsl_action_line_quotes_unix_installer_without_pipefail() {
-            let line = build_wsl_tool_action_line("Ubuntu", HERMES_INSTALL_UNIX, None, None)
+        fn automatic_wsl_actions_use_the_initialized_shell() {
+            for action in [ToolLifecycleAction::Install, ToolLifecycleAction::Update] {
+                let command = wsl_tool_action_shell_command("codex", action).unwrap();
+                for flag in [None, Some("-lc")] {
+                    let line =
+                        build_wsl_tool_action_line("Ubuntu-24.04", &command, None, flag).unwrap();
+                    assert_eq!(
+                        line,
+                        format!(
+                            "wsl.exe -d Ubuntu-24.04 --exec sh -c {}",
+                            windows_cmd_double_quote_arg(&wsl_lifecycle_auto_command(
+                                &command, flag
+                            ))
+                        )
+                    );
+                    assert_eq!(line.matches('"').count(), 2);
+                }
+            }
+            assert!(build_wsl_tool_action_line("Ubuntu", "npm", None, Some("-bad")).is_err());
+        }
+
+        #[test]
+        fn explicit_wsl_action_line_quotes_unix_installer_without_pipefail() {
+            let line = build_wsl_tool_action_line("Ubuntu", HERMES_INSTALL_UNIX, Some("sh"), None)
                 .expect("valid WSL command line");
             assert!(line.starts_with("wsl.exe -d Ubuntu -- sh -c "), "{line}");
             assert!(!line.contains("| bash") && line.contains(" -o $tmp && bash $tmp"));
