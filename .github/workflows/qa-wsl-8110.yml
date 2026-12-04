@@ -1,0 +1,119 @@
+name: WSL lifecycle native comparison
+on:
+  push:
+    branches: [qa/wsl-lifecycle-8110-dec04]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 3
+      - uses: Vampire/setup-wsl@d1da7f2c0322a5ee4f24975344f67fc0f5baf364
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          additional-packages: fish zsh
+      - name: Compare production batch lines on Windows and WSL2
+        env:
+          PYTHONUTF8: '1'
+        shell: python {0}
+        run: |
+          from pathlib import Path
+          import re, sys
+          
+          def source_fn(source, name):
+              match = re.search(r'^(?:pub\(super\) )?fn '+name+r'\(', source, re.M)
+              assert match, name
+              i = match.start()
+              return source[i:source.index('\n}',i)+2].removeprefix('pub(super) ')
+          
+          def generate(lifecycle, misc, target):
+              common = ['win_double_quote','windows_cmd_double_quote_arg','is_valid_wsl_distro_name','is_valid_shell','is_valid_shell_flag','default_flag_for_shell','shell_single_quote']
+              funcs = [source_fn(misc, f) for f in common]
+              if '\nfn wsl_lifecycle_auto_command(' in lifecycle:
+                  funcs.append(source_fn(lifecycle, 'wsl_lifecycle_auto_command'))
+              funcs.append(source_fn(lifecycle, 'build_wsl_tool_action_line'))
+              target.write_text('\n\n'.join(funcs)+'''
+          fn main() {
+              let args: Vec<_> = std::env::args().skip(1).collect();
+              let shell = args.get(1).map(String::as_str).filter(|s| !s.is_empty());
+              let flag = args.get(2).map(String::as_str);
+              println!("{}", build_wsl_tool_action_line("Ubuntu-24.04", &args[0], shell, flag).unwrap());
+          }
+          ''')
+          
+          
+          import os, subprocess, tempfile
+          from pathlib import Path
+          
+          def run(args, **kw):
+              return subprocess.run(args, check=True, capture_output=True, **kw)
+          
+          def wsl(user, *args, stdin=None):
+              return run(['wsl.exe','-d','Ubuntu-24.04','-u',user,'--exec',*args],input=stdin)
+          
+          def blob(rev, name):
+              return run(['git','show',rev+':src-tauri/src/commands/'+name]).stdout.decode('utf-8')
+          
+          def generator(tmp, rev, name):
+              d = tmp/name
+              (d/'src').mkdir(parents=True)
+              (d/'Cargo.toml').write_text('[package]\nname="'+name+'"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nbase64="=0.22.1"\n')
+              generate(blob(rev,'tool_lifecycle_command.rs'),blob(rev,'misc.rs'),d/'src/main.rs')
+              subprocess.run(['cargo','+stable','build','--quiet'],cwd=d,check=True)
+              return d/'target/debug'/(name+'.exe')
+          
+          def batch(exe, user, payload, root, *args):
+              line=run([str(exe),payload,*args]).stdout.decode().strip()
+              line=line.replace('wsl.exe -d Ubuntu-24.04 ',f'wsl.exe -d Ubuntu-24.04 -u {user} ',1)
+              path=root/'fixture.cmd'
+              path.write_bytes(('@echo off\r\n'+line+'\r\nexit /b %errorlevel%\r\n').encode('utf-8'))
+              return subprocess.run(['cmd.exe','/d','/c','fixture.cmd'],cwd=root,capture_output=True)
+          
+          fixture = r'''set -eu
+          home=$(getent passwd "$1" | cut -d: -f6)
+          prefix="$home/npm prefix's 中文"
+          mkdir -p "$prefix" "$home/.config/fish"
+          cat > "$prefix/npm" <<'NPM'
+          #!/bin/sh
+          printf '%s\n' "$1" >> "$HOME/calls"
+          printf '%s' "$2"
+          case "$1" in update) exit 42 ;; *) exit 0 ;; esac
+          NPM
+          chmod +x "$prefix/npm"
+          printf '%s\n' 'export PATH="$HOME/npm prefix'\''s 中文:$PATH"' > "$home/.zshrc"
+          printf '%s\n' 'set -gx PATH "$HOME/npm prefix'\''s 中文" $PATH' > "$home/.config/fish/config.fish"
+          chown -R "$1" "$home"
+          '''
+          
+          with tempfile.TemporaryDirectory() as temp:
+              root=Path(temp)
+              base=generator(root,'867a7f7c64d42044688520a968dd9c68d7ceea9f','baseline')
+              fix=generator(root,'9b47f34644ad6407f30c07b6d6dbdedc7a984dea','candidate')
+              for shell in ['zsh','fish']:
+                  user='ccswslqa'+shell
+                  wsl('root','useradd','-m','-s','/usr/bin/'+shell,user)
+                  try:
+                      wsl('root','sh','-s','--',user,stdin=fixture.encode())
+                      if shell=='zsh':
+                          red=batch(base,user,'npm --version',root)
+                          assert red.returncode==127 and b'npm' in red.stderr,red
+                          print('baseline zsh: npm not found, exit 127',flush=True)
+                      calls=0
+                      value='中文 " %PATH% ! & $HOME'
+                      for action,code in [('install',0),('update',42)]:
+                          out=batch(fix,user,"npm "+action+" '"+value+"'",root)
+                          assert (out.returncode,out.stdout.decode())==(code,value),out
+                          calls+=1
+                          log=wsl(user,'cat',f'/home/{user}/calls').stdout.decode().splitlines()
+                          assert len(log)==calls and log[-1]==action,log
+                      print(shell+': startup-only PATH, literal payload, status 0 and 42, each action executed once',flush=True)
+                      before=run([str(base),'npm --version','/bin/sh','-c']).stdout
+                      after=run([str(fix),'npm --version','/bin/sh','-c']).stdout
+                      assert before==after
+                  finally:
+                      wsl('root','userdel','-r',user)
